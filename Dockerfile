@@ -8,7 +8,7 @@ COPY pyproject.toml uv.lock README.md ./
 
 COPY airflow/src/multiply_by_23.py ./multiply_by_23.py
 
-RUN uv sync --frozen --no-dev
+RUN uv sync --locked --no-dev
 
 
 FROM python:3.13-slim@sha256:739e7213785e88c0f702dcdc12c0973afcbd606dbf021a589cab77d6b00b579d
