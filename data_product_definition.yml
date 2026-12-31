@@ -5,6 +5,8 @@ github_maintainer_team_slug: "exnihilo-team"
 github_repo_visibility: "public"
 team_google_group: "data_team@adamdataservices.com"
 
+github_maintainers_can_bypass_pr: true
+
 gcp:
   buckets:
     - name: "test-bucket"
