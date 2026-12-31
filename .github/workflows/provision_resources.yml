@@ -5,6 +5,11 @@ on:
   push:
     branches:
       - '**'
+    # Release tags deploy to prod, which refuses the other ones
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+  pull_request:
 
 permissions:
   id-token: write
@@ -16,6 +21,8 @@ env:
   GENESIS_ACTION_VERSION: v0.21.0
   GENESIS_VERSION: v0.29.0
   BUILD_DOCKER_IMAGE: true
+  # The commit of the pull request, not the merge commit GitHub creates for it
+  COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
 
@@ -23,25 +30,42 @@ jobs:
   config:
     name: "Resolve flags"
     runs-on: ubuntu-latest
+    # Skip pull requests opened from a fork (a copy of the repository in another GitHub account).
+    # Second barrier: the settings of the repository already prevent them, see the `github` module
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     outputs:
       build_docker_image: ${{ env.BUILD_DOCKER_IMAGE }}
+      skip: ${{ steps.pull_request.outputs.skip }}
     steps:
-      - run: echo "build_docker_image=${BUILD_DOCKER_IMAGE}"
+      # The pull request has its own run for the same commit
+      - name: Skip the push when its branch has an open pull request
+        id: pull_request
+        if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          OPEN=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open \
+            --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')
+          if [[ "$OPEN" -gt 0 ]]; then
+            echo "::notice::'$BRANCH' has an open pull request: its own run provisions this commit."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
 
   build-docker-image:
     name: "Build and publish Docker image"
     needs: config
-    if: ${{ needs.config.outputs.build_docker_image == 'true' }}
+    if: ${{ needs.config.outputs.build_docker_image == 'true' && needs.config.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     environment: ${{ startsWith(github.ref, 'refs/tags/') && 'prod' || 'dev' }}
     outputs:
-      image: ${{ steps.build.outputs.image }}
-      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.image.outputs.image }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ env.COMMIT_SHA }}
           fetch-depth: 0
 
       - name: Checkout genesis-action
@@ -51,7 +75,47 @@ jobs:
           ref: ${{ env.GENESIS_ACTION_VERSION }}
           path: .genesis-action
 
+      - name: Compute the next version
+        id: release
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: ./.genesis-action/semantic-release
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          dry_run: "true"
+
+      - name: Resolve the image
+        id: image
+        env:
+          REPOSITORY_URL: ${{ vars.ARTIFACT_REGISTRY_REPOSITORY_URL }}
+          IMAGE_NAME: ${{ github.event.repository.name }}
+          NEXT_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if [[ ! -f Dockerfile ]]; then
+            echo "::notice::No Dockerfile, so no Docker image."
+            exit 0
+          fi
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            # Without a pre-release suffix. No commit to release: the last version
+            VERSION="${NEXT_VERSION%%-*}"
+            if [[ -z "$VERSION" ]]; then
+              VERSION=$(git tag --list 'v*' --sort=-version:refname | grep -m1 -xE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)
+            fi
+            TAG="${VERSION:-v0.0.0}-rc.${GITHUB_RUN_NUMBER}"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="$SHORT_SHA"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "image=${REPOSITORY_URL}/${IMAGE_NAME}:${TAG}"
+            echo "sha_image=${REPOSITORY_URL}/${IMAGE_NAME}:${SHORT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Docker image: \`${REPOSITORY_URL}/${IMAGE_NAME}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+
       - id: auth
+        if: ${{ steps.image.outputs.image != '' && github.event_name != 'workflow_dispatch' }}
         uses: ./.genesis-action/authenticate-with-gcp
         with:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_NAME }}
@@ -59,46 +123,43 @@ jobs:
           service_account: ${{ vars.DEPLOYMENT_SERVICE_ACCOUNT_EMAIL }}
           token_format: access_token
 
-      - id: release
-        uses: ./.genesis-action/semantic-release
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-
       - id: build
-        if: ${{ steps.release.outputs.released == 'true' }}
+        if: ${{ steps.image.outputs.image != '' && github.event_name != 'workflow_dispatch' }}
         uses: ./.genesis-action/build-and-push-docker-image
         with:
           repository_url: ${{ vars.ARTIFACT_REGISTRY_REPOSITORY_URL }}
-          version: ${{ steps.release.outputs.version }}
+          image_name: ${{ github.event.repository.name }}
+          version: ${{ steps.image.outputs.tag }}
           registry_password: ${{ steps.auth.outputs.access_token }}
 
-      - name: Show image
-        if: ${{ steps.build.outputs.image != '' }}
+      # For the manual runs on this commit. The tag already exists, and cannot be overwritten, when
+      # the commit was pushed before the pull request was opened.
+      - name: Tag the image of the pull request with the short sha
+        if: ${{ steps.image.outputs.image != '' && github.event_name == 'pull_request' }}
         env:
-          IMAGE: ${{ steps.build.outputs.image }}
-          VERSION: ${{ steps.release.outputs.version }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          SHA_IMAGE: ${{ steps.image.outputs.sha_image }}
         run: |
-          echo "Image: ${IMAGE%:*}"
-          echo "Tag:   ${VERSION}"
-          echo "Full:  ${IMAGE}"
-          {
-            echo "### Docker image pushed"
-            echo "- Image: \`${IMAGE%:*}\`"
-            echo "- Tag: \`${VERSION}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools create --tag "$SHA_IMAGE" "$IMAGE" \
+            || echo "::notice::$SHA_IMAGE was not created, it probably exists already."
 
   provision-resources:
     name: "Provision resources"
     runs-on: ubuntu-latest
     environment: ${{ startsWith(github.ref, 'refs/tags/') && 'prod' || 'dev' }}
-    needs: build-docker-image
+    # One run at a time per environment: they share a Terraform state
+    concurrency:
+      group: provision-resources-${{ startsWith(github.ref, 'refs/tags/') && 'prod' || 'dev' }}
+      cancel-in-progress: false
+    needs: [config, build-docker-image]
     # Run when the build succeeded or was skipped via BUILD_DOCKER_IMAGE
-    if: ${{ !cancelled() && contains(fromJSON('["success","skipped"]'), needs.build-docker-image.result) }}
+    if: ${{ !cancelled() && needs.config.result == 'success' && needs.config.outputs.skip != 'true' && contains(fromJSON('["success","skipped"]'), needs.build-docker-image.result) }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ env.COMMIT_SHA }}
           fetch-depth: 0
 
       - name: Checkout genesis-action
@@ -113,6 +174,14 @@ jobs:
           workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER_NAME }}
           gcp_project: ${{ vars.PROJECT_ID }}
 
+      - name: Add the Docker image to the variables
+        id: env_vars
+        env:
+          VARS: ${{ toJSON(vars) }}
+          DOCKER_IMAGE: ${{ needs.build-docker-image.outputs.image }}
+        run: |
+          echo "json=$(jq -c '. + {DOCKER_IMAGE: env.DOCKER_IMAGE}' <<< "$VARS")" >> "$GITHUB_OUTPUT"
+
       - uses: ./.genesis-action/genesis-infra-api
         with:
           action: provision-resources
@@ -120,5 +189,5 @@ jobs:
           genesis_version: ${{ env.GENESIS_VERSION }}
           debug: true
           run_terraform_apply: true
-          env_vars: ${{ toJSON(vars) }}
+          env_vars: ${{ steps.env_vars.outputs.json }}
           secrets: ${{ toJSON(secrets) }}
